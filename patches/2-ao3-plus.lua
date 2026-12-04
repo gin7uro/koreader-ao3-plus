@@ -412,6 +412,50 @@ local function tag_list_from_page(page, label_pattern)
     return names
 end
 
+-- A manifest href is relative to the OPF file's own directory, not the zip
+-- root (e.g. "content.opf" at the root next to an "OEBPS/" folder).
+local function resolve_href(base_dir, href)
+    href = href:gsub("#.*$", "")
+    return base_dir == "" and href or (base_dir .. href)
+end
+
+-- Alphabetical filename order usually matches reading order for AO3's own
+-- downloads, but tools that re-save the EPUB (e.g. Calibre conversions done
+-- to embed a custom/large font) can rename content files so that the Ao3
+-- preface page sorts after every chapter file. Reading the OPF's <spine>
+-- gives the real reading order regardless of how files were renamed. Returns
+-- nil if the container/OPF can't be found or parsed, so callers can fall
+-- back to the alphabetical list.
+local function spine_order_from_epub(reader)
+    local container = reader:extractToMemory("META-INF/container.xml")
+    local opf_path = container and container:match(
+        '<rootfile[^>]*full%-path="([^"]+)"')
+    if not opf_path then return nil end
+    local opf = reader:extractToMemory(opf_path)
+    if not opf then return nil end
+    local base_dir = opf_path:match("^(.*/)") or ""
+
+    local manifest = {}
+    for id, href in opf:gmatch(
+            '<item%f[%s][^>]-%sid="([^"]+)"[^>]-%shref="([^"]+)"') do
+        manifest[id] = resolve_href(base_dir, href)
+    end
+    -- `href` can precede `id` in the attribute list.
+    for href, id in opf:gmatch(
+            '<item%f[%s][^>]-%shref="([^"]+)"[^>]-%sid="([^"]+)"') do
+        if not manifest[id] then
+            manifest[id] = resolve_href(base_dir, href)
+        end
+    end
+
+    local ordered = {}
+    for idref in opf:gmatch('<itemref%f[%s][^>]-%sidref="([^"]+)"') do
+        local path = manifest[idref]
+        if path then ordered[#ordered + 1] = path end
+    end
+    return #ordered > 0 and ordered or nil
+end
+
 local function scan_epub_metadata(filepath)
     -- Ao3 normally places these fields in the first HTML chapter pages. A
     -- short bounded scan avoids reading an entire EPUB on every list refresh,
@@ -425,12 +469,31 @@ local function scan_epub_metadata(filepath)
             return empty_metadata()
         end
         local names = {}
+        local entry_set = {}
         for entry in reader:iterate() do
             if entry.path and entry.path:lower():match("%.x?html?$") then
                 names[#names + 1] = entry.path
+                entry_set[entry.path] = true
             end
         end
         table.sort(names)
+        local spine_ok, spine = pcall(spine_order_from_epub, reader)
+        if spine_ok and spine then
+            local ordered, seen = {}, {}
+            for _, path in ipairs(spine) do
+                if entry_set[path] and not seen[path] then
+                    ordered[#ordered + 1] = path
+                    seen[path] = true
+                end
+            end
+            for _, path in ipairs(names) do
+                if not seen[path] then
+                    ordered[#ordered + 1] = path
+                    seen[path] = true
+                end
+            end
+            if #ordered > 0 then names = ordered end
+        end
         local metadata = empty_metadata()
         for i = 1, math.min(#names, 4) do
             local page = reader:extractToMemory(names[i])
@@ -1981,10 +2044,14 @@ local function patch_coverbrowser(plugin)
                                     checked_func = tag_source_is_scanned,
                                     keep_menu_open = true,
                                     callback = function()
+                                        local new_source
+                                        if tag_source_is_scanned() then
+                                            new_source = nil
+                                        else
+                                            new_source = "scanned"
+                                        end
                                         G_reader_settings:saveSetting(
-                                            "ao3_plus_tag_source",
-                                            tag_source_is_scanned()
-                                                and nil or "scanned")
+                                            "ao3_plus_tag_source", new_source)
                                         refresh_file_list()
                                     end,
                                     help_text = _(
